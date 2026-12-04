@@ -1,0 +1,25 @@
+{
+  "version": "4",
+  "status": "firing",
+  "receiver": "agent",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "NodeDiskSpaceLow", "instance": "web-1:9100", "mountpoint": "/", "job": "node", "severity": "warning"},
+      "annotations": {"summary": "Low disk space on / (web-1:9100): 11.2% free", "agent_skill": "node-disk-space-low"},
+      "startsAt": "2026-12-04T09:12:00Z"
+    },
+    {
+      "status": "firing",
+      "labels": {"alertname": "KubePodCrashLooping", "namespace": "shop", "pod": "api-7d9f8-x2kq", "container": "api", "severity": "warning"},
+      "annotations": {"summary": "Pod shop/api-7d9f8-x2kq (api) is crash-looping"},
+      "startsAt": "2026-12-04T09:20:00Z"
+    },
+    {
+      "status": "firing",
+      "labels": {"alertname": "BlackboxProbeFailed", "instance": "https://example.com", "job": "blackbox", "severity": "critical"},
+      "annotations": {"summary": "Probe failed for https://example.com"},
+      "startsAt": "2026-12-04T09:25:00Z"
+    }
+  ]
+}

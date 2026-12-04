@@ -1,0 +1,69 @@
+node.yml:
+  group: triage-node
+  comment: Expects the node-exporter job name to match job=~"node.*".
+  rules:
+    - alert: NodeDown
+      expr: up{job=~"node.*"} == 0
+      for: 3m
+      summary: "Host {{ $labels.instance }} is not reachable by Prometheus"
+    - alert: NodeDiskSpaceLow
+      for: 10m
+      summary: "Low disk space on {{ $labels.mountpoint }} ({{ $labels.instance }}): {{ $value | humanize }}% free"
+      expr: |
+        node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"}
+          / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} * 100 < 15
+        and node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} > 0
+        and node_filesystem_readonly{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} == 0
+    - alert: NodeDiskSpaceCritical
+      for: 5m
+      summary: "Disk almost full on {{ $labels.mountpoint }} ({{ $labels.instance }}): {{ $value | humanize }}% free"
+      expr: |
+        node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"}
+          / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} * 100 < 5
+        and node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} > 0
+        and node_filesystem_readonly{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|iso9660|autofs|fuse.*|nfs.*|cifs"} == 0
+    - alert: NodeMemoryLow
+      expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 10
+      for: 10m
+      summary: "Low memory on {{ $labels.instance }}: {{ $value | humanize }}% available"
+    - alert: NodeMemoryCritical
+      expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 4
+      for: 5m
+      summary: "Memory almost exhausted on {{ $labels.instance }}: {{ $value | humanize }}% available"
+    - alert: NodeCpuHigh
+      expr: 100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100 > 90
+      for: 15m
+      summary: "CPU above 90% on {{ $labels.instance }} for 15 minutes"
+kubernetes.yml:
+  group: triage-kubernetes
+  comment: Needs kube-state-metrics and apiserver metrics (job="apiserver").
+  rules:
+    - alert: KubePodCrashLooping
+      expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+      for: 10m
+      summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is crash-looping"
+    - alert: KubeApiCertExpiresSoon
+      for: 10m
+      summary: "A client certificate used against kube-apiserver expires in under 7 days ({{ $labels.instance }})"
+      expr: |
+        histogram_quantile(0.01, sum by (instance, le) (
+          rate(apiserver_client_certificate_expiration_seconds_bucket{job="apiserver"}[5m])
+        )) / 86400 < 7
+        and histogram_quantile(0.01, sum by (instance, le) (
+          rate(apiserver_client_certificate_expiration_seconds_bucket{job="apiserver"}[5m])
+        )) / 86400 >= 1
+blackbox.yml:
+  group: triage-blackbox
+  comment: Expects the blackbox_exporter job name to match job=~"blackbox.*".
+  rules:
+    - alert: BlackboxProbeFailed
+      expr: probe_success{job=~"blackbox.*"} == 0
+      for: 3m
+      summary: "Probe failed for {{ $labels.instance }}"
+    - alert: BlackboxSslExpiresSoon
+      for: 1h
+      summary: "TLS certificate of {{ $labels.instance }} expires in {{ $value | humanize }} days"
+      expr: |
+        (probe_ssl_earliest_cert_expiry{job=~"blackbox.*"} - time()) / 86400 < 14
+        and (probe_ssl_earliest_cert_expiry{job=~"blackbox.*"} - time()) / 86400 >= 3
+        and probe_ssl_earliest_cert_expiry{job=~"blackbox.*"} > 0

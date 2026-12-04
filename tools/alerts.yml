@@ -1,0 +1,275 @@
+alerts:
+  - alert: NodeDown
+    skill: node-down
+    what: node-exporter target unreachable
+    severity: critical
+    urgency: A whole host is invisible to monitoring; every other alert for it is now blind.
+    meaning: Prometheus has failed to scrape node-exporter on the instance for 3+ minutes (`up == 0`). The host may be down, the network may be broken, or only the exporter died.
+    promql:
+      - 'up{job=~"node.*", instance="<instance>"}'
+      - 'changes(up{instance="<instance>"}[1h])   # flapping?'
+    diagnose:
+      - 'ping -c 3 <host>                      # is the machine alive at all?'
+      - 'nc -zv <host> 9100                    # is the exporter port open?'
+      - 'curl -s --max-time 5 http://<host>:9100/metrics | head -5'
+      - '# on the host, if you can log in:'
+      - 'systemctl status node_exporter --no-pager'
+      - 'journalctl -u node_exporter --since "30 min ago" --no-pager | tail -50'
+      - 'uptime; last -x reboot | head -3      # did it just reboot?'
+    causes:
+      "ping fails, SSH fails": 'the host or its network is down; check the hypervisor/cloud console.'
+      "ping ok, port 9100 closed": 'exporter stopped or a firewall rule changed.'
+      "port open, curl times out": 'exporter hung or the host is overloaded (check load and memory).'
+      "everything works from your shell": 'Prometheus side problem: DNS, service discovery or network policy between Prometheus and the host.'
+    fixes:
+      - 'Exporter stopped: `sudo systemctl restart node_exporter` (low risk).'
+      - 'Firewall: re-open TCP 9100 for the Prometheus server only, not for the internet.'
+      - 'Host down: power-cycle from the provider console (medium risk, ask the owner of the workload first).'
+    escalate:
+      - The host runs a database or other stateful service and does not answer on SSH.
+      - More than one host went down at the same minute (network or provider incident).
+
+  - alert: NodeDiskSpaceLow
+    skill: node-disk-space-low
+    what: filesystem below 15% free
+    severity: warning
+    urgency: Not urgent yet; fix within the working day.
+    meaning: A writable filesystem on the host has less than 15% free space for 10+ minutes.
+    promql:
+      - 'node_filesystem_avail_bytes{instance="<instance>", mountpoint="<mountpoint>"} / node_filesystem_size_bytes * 100'
+      - 'predict_linear(node_filesystem_avail_bytes{instance="<instance>", mountpoint="<mountpoint>"}[6h], 24*3600) < 0   # full within 24h?'
+    diagnose:
+      - 'df -hT <mountpoint>'
+      - 'df -i <mountpoint>                     # inodes can run out too'
+      - 'sudo du -xh --max-depth=2 <mountpoint> 2>/dev/null | sort -rh | head -20'
+      - 'sudo journalctl --disk-usage'
+      - 'docker system df 2>/dev/null           # images, volumes, build cache'
+      - 'sudo lsof +L1 2>/dev/null | head       # deleted files still held open'
+    causes:
+      "/var/log or journal is large": 'log rotation is missing or too generous.'
+      "/var/lib/docker is large": 'old images, stopped containers or build cache.'
+      "lsof +L1 shows big files": 'a process still holds deleted files; space returns only after it restarts.'
+      "a data directory grows steadily": 'real growth; plan a bigger disk.'
+    fixes:
+      - 'Journal: `sudo journalctl --vacuum-size=500M` (low risk).'
+      - 'Docker: `docker image prune -a --filter "until=168h"` (medium risk: removes unused images older than 7 days).'
+      - 'Logs: add or fix a logrotate rule rather than deleting files by hand.'
+      - 'Real growth: extend the volume; there is nothing to clean.'
+    escalate:
+      - The filesystem holds a database data directory.
+      - predict_linear says it will be full in less than 4 hours.
+
+  - alert: NodeDiskSpaceCritical
+    skill: node-disk-space-critical
+    what: filesystem below 5% free
+    severity: critical
+    urgency: Act now; databases and services start failing on write when the disk is full.
+    meaning: A writable filesystem has less than 5% free space for 5+ minutes.
+    promql:
+      - 'node_filesystem_avail_bytes{instance="<instance>", mountpoint="<mountpoint>"} / 1024^3   # GiB left'
+      - 'deriv(node_filesystem_avail_bytes{instance="<instance>", mountpoint="<mountpoint>"}[30m])   # bytes/s, negative = filling'
+    diagnose:
+      - 'df -hT <mountpoint>; df -i <mountpoint>'
+      - 'sudo du -xh --max-depth=3 <mountpoint> 2>/dev/null | sort -rh | head -25'
+      - 'sudo find <mountpoint> -xdev -type f -size +1G -mmin -120 -printf "%s %p\n" 2>/dev/null | sort -rn | head   # big files written in the last 2h'
+      - 'sudo lsof +L1 2>/dev/null | sort -k7 -rn | head'
+    causes:
+      "a single file grew fast in the last hours": 'runaway log, core dump or a stuck export/backup.'
+      "database WAL/binlog directory is huge": 'replication or archiving is stuck; do not delete WAL files by hand.'
+      "deleted-but-open files": 'restart of the holding process frees space.'
+    fixes:
+      - 'Fastest safe space: `sudo journalctl --vacuum-size=200M`, truncate (not delete) a runaway log with `: > file.log` after the human confirms.'
+      - 'Stuck WAL/binlog: fix replication/archiving first, then let the database clean up itself.'
+      - 'Extend the volume if your cloud allows online resize.'
+    escalate:
+      - Database files are involved (PostgreSQL WAL, MySQL binlog, Elasticsearch data).
+      - Free space keeps falling after cleanup.
+
+  - alert: NodeMemoryLow
+    skill: node-memory-low
+    what: available memory below 10%
+    severity: warning
+    urgency: Watch it; fix before it turns into NodeMemoryCritical and the OOM killer.
+    meaning: MemAvailable has been below 10% of total memory for 10+ minutes.
+    promql:
+      - 'node_memory_MemAvailable_bytes{instance="<instance>"} / node_memory_MemTotal_bytes * 100'
+      - 'rate(node_vmstat_pgmajfault{instance="<instance>"}[5m])   # heavy paging?'
+    diagnose:
+      - 'free -h'
+      - 'ps aux --sort=-rss | head -15'
+      - 'systemd-cgtop -m -n 1 2>/dev/null | head -15'
+      - 'docker stats --no-stream 2>/dev/null | sort -k4 -h -r | head'
+      - 'sudo dmesg -T | grep -i -E "oom|killed process" | tail'
+    causes:
+      "one process grows over hours": 'likely a memory leak.'
+      "JVM or database uses a fixed large share": 'by design; check its heap/buffer settings against host RAM.'
+      "many containers without limits": 'no memory limits set, they compete.'
+    fixes:
+      - 'Leak: restart the leaking service in a quiet window (medium risk), open a bug with the RSS graph.'
+      - 'Set memory limits for containers/systemd units (`MemoryMax=`).'
+      - 'Add RAM or move a workload if usage is legitimately high.'
+    escalate:
+      - The top process is a database.
+      - Swap usage is growing fast.
+
+  - alert: NodeMemoryCritical
+    skill: node-memory-critical
+    what: available memory below 4%
+    severity: critical
+    urgency: Act now; the OOM killer may kill an important process at any moment.
+    meaning: MemAvailable has been below 4% of total memory for 5+ minutes.
+    promql:
+      - 'node_memory_MemAvailable_bytes{instance="<instance>"} / 1024^2   # MiB left'
+      - 'increase(node_vmstat_oom_kill{instance="<instance>"}[1h])   # OOM kills already happened?'
+    diagnose:
+      - 'free -h; vmstat 1 5'
+      - 'ps aux --sort=-rss | head -10'
+      - 'sudo dmesg -T | grep -i -E "out of memory|killed process" | tail -20'
+      - 'journalctl -k --since "1 hour ago" --no-pager | grep -i oom | tail'
+    causes:
+      "a recent deploy or cron job started just before": 'the new workload does not fit.'
+      "dmesg already shows killed processes": 'OOM killer is active; check which service died.'
+      "page cache is small and swap is full": 'real memory exhaustion, not cache.'
+    fixes:
+      - 'Stop or restart the top non-critical consumer (ask first, name the process and PID).'
+      - 'Roll back the deploy that added the load.'
+      - 'Temporary swap file only as a stopgap; it slows the host down.'
+    escalate:
+      - OOM killed a database or the main application.
+      - The host is unresponsive over SSH.
+
+  - alert: NodeCpuHigh
+    skill: node-cpu-high
+    what: CPU usage above 90%
+    severity: warning
+    urgency: Usually not an outage; find out whether it is expected load or a runaway process.
+    meaning: Average CPU usage across all cores has been above 90% for 15+ minutes.
+    promql:
+      - '100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle", instance="<instance>"}[5m])) * 100'
+      - 'avg by (mode) (rate(node_cpu_seconds_total{instance="<instance>"}[5m]))   # user vs system vs iowait vs steal'
+    diagnose:
+      - 'uptime                                  # load average vs number of cores (nproc)'
+      - 'top -b -n 1 -o %CPU | head -20'
+      - 'pidstat 1 5 2>/dev/null | sort -k8 -rn | head   # sysstat package'
+      - 'vmstat 1 5                              # wa = iowait, st = steal'
+    causes:
+      "one process at 100% for hours": 'infinite loop, stuck job or crypto-miner; check its parent and start time.'
+      "high iowait": 'the disk is the bottleneck, not the CPU.'
+      "high steal": 'a noisy neighbour on the hypervisor; ask the provider or move the VM.'
+      "many worker processes, traffic is up": 'legitimate load; scale out.'
+    fixes:
+      - 'Runaway process: stop it after the human confirms (name PID, user, command line).'
+      - 'Unknown binary in /tmp or a user crontab: treat as a possible compromise, do not just kill it, escalate.'
+      - 'Legitimate load: add cores or instances.'
+    escalate:
+      - Unknown process or binary (possible miner/compromise).
+      - CPU stays high together with rising latency for users.
+
+  - alert: KubePodCrashLooping
+    skill: kube-pod-crash-looping
+    what: container restarting repeatedly
+    severity: warning
+    urgency: The service may be partly or fully down depending on replicas.
+    meaning: A container in the pod has been in CrashLoopBackOff for 10+ minutes; it starts, exits, and Kubernetes keeps restarting it with growing delays.
+    promql:
+      - 'increase(kube_pod_container_status_restarts_total{namespace="<namespace>", pod="<pod>"}[15m])'
+      - 'kube_pod_container_status_last_terminated_reason{namespace="<namespace>", pod="<pod>"}'
+    diagnose:
+      - 'kubectl -n <namespace> get pod <pod> -o wide'
+      - 'kubectl -n <namespace> describe pod <pod> | sed -n "/State:/,/Events:/p;/Events:/,$p"'
+      - 'kubectl -n <namespace> logs <pod> -c <container> --previous --tail=100'
+      - 'kubectl -n <namespace> get events --sort-by=.lastTimestamp | tail -20'
+      - 'kubectl -n <namespace> rollout history deploy/<deployment>'
+    causes:
+      "Last State reason OOMKilled": 'memory limit too low or a leak.'
+      "exit code 1 and an error in --previous logs": 'application error, often bad config or a missing secret/env var.'
+      "liveness probe failed in events": 'probe too strict or the app starts slowly.'
+      "started right after a new rollout": 'the new image or config is broken.'
+    fixes:
+      - 'Broken rollout: `kubectl -n <namespace> rollout undo deploy/<deployment>` (medium risk, ask first).'
+      - 'OOMKilled: raise `resources.limits.memory` in the manifest, via Git, not kubectl edit.'
+      - 'Probe: increase `initialDelaySeconds`/`failureThreshold` or add a startupProbe.'
+    escalate:
+      - All replicas are crash-looping (full outage).
+      - The pod belongs to kube-system or a database operator.
+
+  - alert: KubeApiCertExpiresSoon
+    skill: kube-api-cert-expires-soon
+    what: API server client certificate expires in under 7 days
+    severity: warning
+    urgency: Plan the rotation now; when it expires, kubectl and controllers lose access.
+    meaning: A client certificate used against kube-apiserver expires in less than 7 days.
+    promql:
+      - 'histogram_quantile(0.01, sum by (job, le) (rate(apiserver_client_certificate_expiration_seconds_bucket[5m]))) / 86400   # days left'
+    diagnose:
+      - 'sudo kubeadm certs check-expiration 2>/dev/null    # kubeadm clusters'
+      - 'sudo openssl x509 -noout -enddate -in /etc/kubernetes/pki/apiserver.crt'
+      - 'for f in /etc/kubernetes/*.conf; do echo $f; sudo grep client-certificate-data $f | awk "{print \$2}" | base64 -d | openssl x509 -noout -enddate; done'
+      - 'sudo openssl x509 -noout -enddate -in /var/lib/kubelet/pki/kubelet-client-current.pem'
+    causes:
+      "kubeadm shows certs expiring": 'the yearly kubeadm cert rotation did not happen (no upgrade in a year).'
+      "only kubelet client cert": 'kubelet rotation (`rotateCertificates`) is off or broken.'
+      "a service account outside the cluster": 'an external tool uses a long-lived client cert.'
+    fixes:
+      - 'kubeadm: `sudo kubeadm certs renew all` on each control-plane node, then restart static pods (medium risk; one node at a time).'
+      - 'Kubelet: enable `rotateCertificates: true` and approve pending CSRs.'
+      - 'Managed clusters (EKS/GKE/AKS/Yandex): rotation is done by the provider; check the provider console.'
+    escalate:
+      - Less than 24 hours left.
+      - The cluster has a single control-plane node.
+
+  - alert: BlackboxProbeFailed
+    skill: blackbox-probe-failed
+    what: external HTTP/TCP probe failing
+    severity: critical
+    urgency: Users probably cannot reach the site or endpoint.
+    meaning: The blackbox_exporter probe against the target has failed for 3+ minutes (`probe_success == 0`).
+    promql:
+      - 'probe_success{instance="<target>"}'
+      - 'probe_http_status_code{instance="<target>"}'
+      - 'probe_dns_lookup_time_seconds{instance="<target>"}'
+    diagnose:
+      - 'dig +short <hostname>'
+      - 'curl -sS -o /dev/null -w "%{http_code} %{time_total}s\n" --max-time 10 https://<hostname>/'
+      - 'curl -vI --max-time 10 https://<hostname>/ 2>&1 | grep -E "SSL|HTTP/|expire"'
+      - '# from the blackbox_exporter host, to rule out its own network:'
+      - 'curl -s "http://<blackbox-host>:9115/probe?target=<url>&module=http_2xx&debug=true" | tail -30'
+    causes:
+      "DNS returns nothing or a wrong IP": 'DNS record or registrar problem.'
+      "HTTP 5xx": 'the application or reverse proxy is failing; check its logs.'
+      "TLS error": 'certificate expired or wrong chain.'
+      "works from your shell, fails from blackbox host": 'network or firewall between the probe and the site.'
+    fixes:
+      - '5xx after a deploy: roll back (ask first).'
+      - 'Proxy down: `sudo systemctl status nginx` / logs, restart only after confirming config test `nginx -t` passes.'
+      - 'TLS: see blackbox-ssl-expires-soon skill.'
+    escalate:
+      - Customer-facing site down for more than 5 minutes.
+      - DNS problem (changes propagate slowly, needs the domain owner).
+
+  - alert: BlackboxSslExpiresSoon
+    skill: blackbox-ssl-expires-soon
+    what: TLS certificate expires in under 14 days
+    severity: warning
+    urgency: No outage yet; automatic renewal is probably broken.
+    meaning: The TLS certificate served by the target expires in less than 14 days.
+    promql:
+      - '(probe_ssl_earliest_cert_expiry{instance="<target>"} - time()) / 86400   # days left'
+    diagnose:
+      - 'echo | openssl s_client -servername <hostname> -connect <hostname>:443 2>/dev/null | openssl x509 -noout -issuer -enddate'
+      - 'sudo certbot certificates 2>/dev/null'
+      - 'systemctl list-timers | grep -i certbot'
+      - 'sudo tail -50 /var/log/letsencrypt/letsencrypt.log 2>/dev/null'
+      - 'kubectl get certificate -A 2>/dev/null; kubectl describe certificate -n <namespace> <name> 2>/dev/null | tail -20'
+    causes:
+      "certbot log shows challenge failed": 'port 80 closed, DNS moved, or a redirect breaks HTTP-01.'
+      "no certbot timer": 'renewal was never automated.'
+      "cert-manager Certificate not Ready": 'issuer misconfigured or rate-limited by Let''s Encrypt.'
+      "renewed file exists but site serves old cert": 'web server was not reloaded after renewal.'
+    fixes:
+      - 'Test renewal safely: `sudo certbot renew --dry-run`.'
+      - 'Old cert still served: `sudo nginx -t && sudo systemctl reload nginx` (low risk).'
+      - 'Add a deploy hook so the web server reloads after every renewal.'
+    escalate:
+      - Less than 3 days left.
+      - Paid/EV certificate that needs a purchase or the company's CA.
